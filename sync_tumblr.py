@@ -1,6 +1,6 @@
+import html
 import json
 import os
-import random
 import re
 import xml.etree.ElementTree as ET
 from urllib.parse import urlparse
@@ -12,7 +12,8 @@ from bs4 import BeautifulSoup
 FEED_URL = "https://nepalpick.com/feed.xml"
 POSTED_FILE = "posted_tumblr.json"
 TUMBLR_BLOG = "nepalpick"
-POST_STATE = "published"  # Switch to "published" after checking your first draft!
+POST_STATE = "published"
+TITLE_SUFFIX = " | Nepal Pick"
 
 
 def load_posted():
@@ -33,10 +34,42 @@ def clean_text(raw):
 
 
 def clean_url(url):
-    return (url or "").split("?")[0].strip()
+    """Drop tracking parameters (the feed links carry Pinterest UTM tags)."""
+    return (url or "").split("#")[0].split("?")[0].strip()
+
+
+def url_key(url):
+    return clean_url(url).rstrip("/")
+
+
+def clean_title(title):
+    """Remove the brand suffix and the feed's category tag (e.g. " | Travel power")."""
+    title = (title or "").replace(TITLE_SUFFIX, "").strip()
+    head = title.split(" | ")[0].strip()
+    return head if len(head) >= 15 else title
+
+
+def build_tags(item):
+    """Tags that match the page: brand tags, tags from the page type, and the topic itself."""
+    parts = [p for p in urlparse(item["link"]).path.strip("/").split("/") if p]
+    text = (item["title"] + " " + item["link"]).lower()
+    tags = ["nepal travel", "nepal pick", "visit nepal", "travel guide"]
+    if any(k in text for k in ("trek", "base camp", "circuit", "trail", " pass", "himal")):
+        tags += ["trekking in nepal", "himalayas"]
+    if any(k in text for k in ("national park", "wildlife", "safari", "tiger", "rhino", "conservation area")):
+        tags += ["nepal wildlife", "national parks"]
+    if any(k in text for k in ("temple", "stupa", "durbar", "heritage", "monastery")):
+        tags.append("nepal culture")
+    if any(k in text for k in ("permit", "visa")):
+        tags.append("nepal travel tips")
+    topic = re.split(r"[:|(]", clean_title(item["title"]))[0].strip().lower()
+    if 3 <= len(topic) <= 40:
+        tags.append(topic.replace(",", ""))
+    return list(dict.fromkeys(tags))[:10]
 
 
 def fetch_newest_unposted(posted_urls):
+    posted_urls = {url_key(u) for u in posted_urls}
     resp = requests.get(FEED_URL, timeout=30)
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
@@ -46,7 +79,7 @@ def fetch_newest_unposted(posted_urls):
         title = clean_text(item.findtext("title"))
         link = clean_url(item.findtext("link"))
         summary = clean_text(item.findtext("description"))
-        if link and link not in posted_urls:
+        if link and url_key(link) not in posted_urls:
             items.append({"title": title, "link": link, "summary": summary})
 
     if not items:
@@ -59,7 +92,7 @@ def fetch_newest_unposted(posted_urls):
                 entry.findtext("atom:summary", default="", namespaces=ns)
                 or entry.findtext("atom:content", default="", namespaces=ns)
             )
-            if link and link not in posted_urls:
+            if link and url_key(link) not in posted_urls:
                 items.append({"title": title, "link": link, "summary": summary})
 
     if not items:
@@ -95,29 +128,25 @@ def post_to_tumblr(item):
         raise RuntimeError("Could not find 4 keys inside TUMBLR_CREDS.")
     client = pytumblr.TumblrRestClient(keys[0], keys[1], keys[2], keys[3])
 
-    title_clean = item["title"].replace(" | Nepal Pick", "").strip()
-    utm_link = f"{item['link']}?utm_source=tumblr&utm_medium=social"
-    tags = ["nepal travel", "himalayas", "trekking in nepal", "travel guide", "nepal pick"]
+    title_clean = clean_title(item["title"])
+    utm_link = f"{clean_url(item['link'])}?utm_source=tumblr&utm_medium=social"
+    tags = build_tags(item)
 
-    pin_url = get_pin_url(item["link"])
-    local_imgs = [f for f in os.listdir(".") if f.lower().endswith((".jpg", ".jpeg", ".png"))]
+    pin_url = get_pin_url(clean_url(item["link"]))
     caption = (
-        f"<p><strong>{title_clean}</strong></p>"
-        f"<p>{item['summary']}</p>"
+        f"<p><strong>{html.escape(title_clean)}</strong></p>"
+        f"<p>{html.escape(item['summary'])}</p>"
         f"<p><em>Check current permit rules, prices, and schedules before you book.</em></p>"
-        f'<p><a href="{utm_link}">Read the full guide on Nepal Pick &rarr;</a></p>'
+        f'<p><a href="{html.escape(utm_link)}">Read the full guide on Nepal Pick &rarr;</a></p>'
     )
+    print("Title:", title_clean, "| tags:", tags, "| image:", pin_url)
 
     if pin_url:
         res = client.create_photo(
             TUMBLR_BLOG, state=POST_STATE, tags=tags, caption=caption, link=utm_link, source=pin_url
         )
-    elif local_imgs:
-        chosen = random.choice(local_imgs)
-        res = client.create_photo(
-            TUMBLR_BLOG, state=POST_STATE, tags=tags, caption=caption, link=utm_link, data=chosen
-        )
     else:
+        # No article image: post a link card rather than an unrelated stock picture.
         res = client.create_link(
             TUMBLR_BLOG, state=POST_STATE, title=title_clean, url=utm_link, description=item["summary"], tags=tags
         )
